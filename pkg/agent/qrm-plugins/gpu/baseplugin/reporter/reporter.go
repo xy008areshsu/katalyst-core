@@ -25,21 +25,21 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/gogo/protobuf/proto"
-	"github.com/pkg/errors"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
-	cpmerrors "k8s.io/kubernetes/pkg/kubelet/checkpointmanager/errors"
 
 	nodev1alpha1 "github.com/kubewharf/katalyst-api/pkg/apis/node/v1alpha1"
 	"github.com/kubewharf/katalyst-api/pkg/plugins/registration"
 	"github.com/kubewharf/katalyst-api/pkg/plugins/skeleton"
 	"github.com/kubewharf/katalyst-api/pkg/protocol/reporterplugin/v1alpha1"
+	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/kubelet"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/state"
 	"github.com/kubewharf/katalyst-core/pkg/config"
+	pkgconsts "github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
 	metaserverpod "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/pod"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
@@ -52,11 +52,11 @@ import (
 
 const (
 	gpuReporterPluginName                       = "gpu-reporter-plugin"
-	propertyNameGPUTopology                     = "gpu_topology_attribute_key"
 	defaultReportRetryInterval                  = 5 * time.Second
 	metricGetPodListFailed                      = "qrm_gpu_reporter_get_pod_list_failed"
 	metricAddKubeletCheckpointAllocationsFailed = "qrm_gpu_reporter_add_kubelet_checkpoint_allocations_failed"
 	metricEnsureKubeletDevicePluginPathFailed   = "qrm_gpu_reporter_ensure_kubelet_device_plugin_path_failed"
+	metricAddGPUZoneNodesFallbackNUMA           = "qrm_gpu_reporter_add_gpu_zone_nodes_fallback_numa"
 )
 
 var zeroQuantity = *resource.NewQuantity(0, resource.DecimalSI)
@@ -76,8 +76,10 @@ var _ GPUReporter = (*gpuReporterImpl)(nil)
 
 func NewGPUReporter(emitter metrics.MetricEmitter, metaServer *metaserver.MetaServer,
 	conf *config.Configuration, topologyRegistry *machine.DeviceTopologyRegistry, stateGetter func() state.State, deviceTypeToNames map[string]sets.String,
+	kubeletCheckpointManager checkpointmanager.CheckpointManager,
 ) (GPUReporter, error) {
-	plugin, reporter, err := newGPUReporterPlugin(emitter, metaServer, conf, topologyRegistry, stateGetter, deviceTypeToNames)
+	plugin, reporter, err := newGPUReporterPlugin(emitter, metaServer, conf, topologyRegistry, stateGetter, deviceTypeToNames,
+		kubeletCheckpointManager)
 	if err != nil {
 		return nil, fmt.Errorf("create reporter failed: %v", err)
 	}
@@ -114,6 +116,7 @@ type gpuReporterPlugin struct {
 	metaServer *metaserver.MetaServer
 
 	gpuDeviceNames         []string
+	rdmaDeviceNames        []string
 	numaSocketZoneNodeMap  map[util.ZoneNode]util.ZoneNode
 	deviceTopologyRegistry *machine.DeviceTopologyRegistry
 	stateGetter            func() state.State
@@ -122,7 +125,7 @@ type gpuReporterPlugin struct {
 	reportNotifyCh                  chan struct{}
 	reportRetryInterval             time.Duration
 	lastReportContent               *v1alpha1.GetReportContentResponse
-	checkpointManager               checkpointmanager.CheckpointManager
+	kubeletCheckpointManager        checkpointmanager.CheckpointManager
 	kubeletDevicePluginPath         string
 	enableKubeletCheckpointFallback bool
 }
@@ -134,14 +137,11 @@ var (
 
 func newGPUReporterPlugin(emitter metrics.MetricEmitter, metaServer *metaserver.MetaServer,
 	conf *config.Configuration, topologyRegistry *machine.DeviceTopologyRegistry, stateGetter func() state.State, deviceTypeToNames map[string]sets.String,
+	kubeletCheckpointManager checkpointmanager.CheckpointManager,
 ) (skeleton.GenericPlugin, *gpuReporterPlugin, error) {
-	checkpointManager, err := checkpointmanager.NewCheckpointManager(conf.KubeletDevicePluginPath)
-	if err != nil {
-		return nil, nil, fmt.Errorf("new checkpoint manager failed: %v", err)
-	}
-
 	reporter := &gpuReporterPlugin{
 		gpuDeviceNames:                  conf.GPUDeviceNames,
+		rdmaDeviceNames:                 conf.RDMADeviceNames,
 		numaSocketZoneNodeMap:           util.GenerateNumaSocketZone(metaServer.MachineInfo.Topology),
 		emitter:                         emitter,
 		deviceTopologyRegistry:          topologyRegistry,
@@ -150,7 +150,7 @@ func newGPUReporterPlugin(emitter metrics.MetricEmitter, metaServer *metaserver.
 		reportNotifyCh:                  make(chan struct{}, 1),
 		reportRetryInterval:             defaultReportRetryInterval,
 		metaServer:                      metaServer,
-		checkpointManager:               checkpointManager,
+		kubeletCheckpointManager:        kubeletCheckpointManager,
 		kubeletDevicePluginPath:         conf.KubeletDevicePluginPath,
 		enableKubeletCheckpointFallback: conf.EnableKubeletCheckpointFallback,
 	}
@@ -277,11 +277,11 @@ func (p *gpuReporterPlugin) GetReportContent(ctx context.Context, _ *v1alpha1.Em
 
 func (p *gpuReporterPlugin) buildReportResponse() (*v1alpha1.GetReportContentResponse, error) {
 	// The reporter picks the latest topology from all configured GPU devices to report to CNR.
-	topologiesMap, err := p.deviceTopologyRegistry.GetDeviceTopologies(p.gpuDeviceNames)
-	if err != nil {
-		return nil, err
+	topologiesMap, ok := p.deviceTopologyRegistry.GetDeviceTopologies(p.gpuDeviceNames)
+	if !ok {
+		return nil, fmt.Errorf("failed to get any device topology")
 	}
-	latestDeviceTopology := machine.PickLatestDeviceTopology(topologiesMap)
+	latestDeviceTopology, _ := machine.PickLatestDeviceTopology(topologiesMap)
 
 	stateImpl := p.stateGetter()
 	if stateImpl == nil {
@@ -344,7 +344,7 @@ func (p *gpuReporterPlugin) getTopologyZoneReportField(topologiesMap map[string]
 		return nil, fmt.Errorf("no zone resources found for device topology")
 	}
 
-	zoneAllocations, err := p.getZoneAllocations(machineState)
+	zoneAllocations, err := p.getZoneAllocations(topologiesMap, machineState)
 	if err != nil {
 		return nil, err
 	}
@@ -365,12 +365,16 @@ func (p *gpuReporterPlugin) getTopologyZoneReportField(topologiesMap map[string]
 }
 
 func (p *gpuReporterPlugin) getResourcePropertyReportField(latestDeviceTopology *machine.DeviceTopology) (*v1alpha1.ReportField, error) {
-	resourceProperty := p.getGPUResourceProperty(latestDeviceTopology)
-	if resourceProperty == nil {
+	properties := p.getGPUResourceProperty(latestDeviceTopology)
+	if rdmaProperty := p.getRDMAResourceProperty(); rdmaProperty != nil {
+		properties = append(properties, rdmaProperty)
+	}
+
+	if len(properties) == 0 {
 		return nil, nil
 	}
 
-	propertyValues, err := json.Marshal(&resourceProperty)
+	propertyValues, err := json.Marshal(&properties)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal resource property values: %w", err)
 	}
@@ -384,15 +388,35 @@ func (p *gpuReporterPlugin) getResourcePropertyReportField(latestDeviceTopology 
 
 // getGPUResourceProperty returns the different dimensions to differentiate affinity priority of gpu devices.
 func (p *gpuReporterPlugin) getGPUResourceProperty(deviceTopology *machine.DeviceTopology) []*nodev1alpha1.Property {
-	if deviceTopology == nil || deviceTopology.PriorityDimensions == nil {
+	if deviceTopology == nil || len(deviceTopology.PriorityDimensions) == 0 {
 		return nil
 	}
 
 	return []*nodev1alpha1.Property{
 		{
-			PropertyName:   propertyNameGPUTopology,
+			PropertyName:   pkgconsts.PropertyNameGPUTopology,
 			PropertyValues: deviceTopology.PriorityDimensions,
 		},
+	}
+}
+
+// getRDMAResourceProperty reports whether any RDMA device has affinity with
+// any GPU device, as a single property with value "true" or "false".
+func (p *gpuReporterPlugin) getRDMAResourceProperty() *nodev1alpha1.Property {
+	if len(p.rdmaDeviceNames) == 0 || len(p.gpuDeviceNames) == 0 {
+		return nil
+	}
+
+	hasAffinity := p.deviceTopologyRegistry.HasAnyDeviceAffinity(p.gpuDeviceNames, p.rdmaDeviceNames)
+
+	value := "false"
+	if hasAffinity {
+		value = "true"
+	}
+
+	return &nodev1alpha1.Property{
+		PropertyName:   pkgconsts.PropertyNameRDMAAffinityWithGPU,
+		PropertyValues: []string{value},
 	}
 }
 
@@ -504,12 +528,12 @@ func (p *gpuReporterPlugin) getZoneResources(topologiesMap map[string]*machine.D
 }
 
 // getZoneAllocations returns the map of gpu zone nodes to their pod allocations
-func (p *gpuReporterPlugin) getZoneAllocations(machineState state.AllocationResourcesMap) (map[util.ZoneNode]util.ZoneAllocations, error) {
+func (p *gpuReporterPlugin) getZoneAllocations(topologiesMap map[string]*machine.DeviceTopology, machineState state.AllocationResourcesMap) (map[util.ZoneNode]util.ZoneAllocations, error) {
 	// First construct map of device id to allocations
 	idToAllocations := make(map[string]util.ZoneAllocations)
 
 	// Add allocations from machine state
-	p.addStateAllocations(idToAllocations, machineState)
+	p.addStateAllocations(topologiesMap, idToAllocations, machineState)
 
 	// Add allocations from kubelet device manager checkpoint as a fallback.
 	if p.enableKubeletCheckpointFallback {
@@ -535,7 +559,7 @@ func (p *gpuReporterPlugin) getZoneAllocations(machineState state.AllocationReso
 // addStateAllocations merges the allocations stored in the local machine state
 // (Katalyst's QRM state) into the target idToAllocations map. This map acts as
 // an intermediate state mapping device IDs to their corresponding pod allocations.
-func (p *gpuReporterPlugin) addStateAllocations(idToAllocations map[string]util.ZoneAllocations, machineState state.AllocationResourcesMap) {
+func (p *gpuReporterPlugin) addStateAllocations(topologiesMap map[string]*machine.DeviceTopology, idToAllocations map[string]util.ZoneAllocations, machineState state.AllocationResourcesMap) {
 	for resourceName, allocMap := range machineState {
 		for id, allocState := range allocMap {
 			if _, ok := idToAllocations[id]; !ok {
@@ -552,6 +576,11 @@ func (p *gpuReporterPlugin) addStateAllocations(idToAllocations map[string]util.
 
 					// Override the resource name if there is a specified device name
 					if allocInfo.DeviceName != "" {
+						// Skip reporting if it is not a GPU device
+						if _, ok := topologiesMap[allocInfo.DeviceName]; !ok {
+							continue
+						}
+
 						resourceName = v1.ResourceName(allocInfo.DeviceName)
 					}
 
@@ -573,25 +602,17 @@ func (p *gpuReporterPlugin) addStateAllocations(idToAllocations map[string]util.
 // into the target idToAllocations map. This prevents reporting inconsistencies where a device is already
 // allocated to a pod by kubelet, but the local QRM state has not yet fully synced or recorded the allocation.
 func (p *gpuReporterPlugin) addKubeletCheckpointAllocations(idToAllocations map[string]util.ZoneAllocations) error {
-	if p.checkpointManager == nil {
+	if p.kubeletCheckpointManager == nil {
 		return fmt.Errorf("kubelet checkpoint manager is nil")
 	}
 
-	checkpointData, err := native.GetKubeletCheckpoint(p.checkpointManager)
+	kubeletAllocations, err := kubelet.ReadAllocations(p.kubeletCheckpointManager, sets.NewString(p.gpuDeviceNames...))
 	if err != nil {
-		if errors.Is(err, cpmerrors.ErrCheckpointNotFound) {
-			general.Infof("kubelet checkpoint not found, skip")
-			return nil
-		}
-		return fmt.Errorf("failed to get kubelet checkpoint: %v", err)
+		return err
 	}
-
-	podDeviceEntries, _ := checkpointData.GetDataInLatestFormat()
-	if len(podDeviceEntries) == 0 {
+	if len(kubeletAllocations) == 0 {
 		return nil
 	}
-
-	validDeviceNames := sets.NewString(p.gpuDeviceNames...)
 
 	activePods, err := p.metaServer.GetPodList(context.WithValue(p.ctx, metaserverpod.BypassCacheKey, metaserverpod.BypassCacheTrue), native.PodIsActive)
 	if err != nil {
@@ -604,13 +625,7 @@ func (p *gpuReporterPlugin) addKubeletCheckpointAllocations(idToAllocations map[
 		return string(obj.GetUID())
 	})
 
-	for _, entry := range podDeviceEntries {
-		// Check if the reported resource is a valid GPU device name.
-		// If not in gpuDeviceNames, skip it to avoid reporting invalid devices.
-		if !validDeviceNames.Has(entry.ResourceName) {
-			continue
-		}
-
+	for _, entry := range kubeletAllocations {
 		resourceName := v1.ResourceName(entry.ResourceName)
 
 		pod, ok := activePodMap[entry.PodUID]
@@ -622,37 +637,34 @@ func (p *gpuReporterPlugin) addKubeletCheckpointAllocations(idToAllocations map[
 		// Generate consumer key using namespace, name and podUID
 		consumer := native.GenerateNamespaceNameUIDKey(pod.Namespace, pod.Name, entry.PodUID)
 
-		// Iterate through all devices per NUMA node
-		for numaNode, deviceIDs := range entry.DeviceIDs {
-			for _, deviceID := range deviceIDs {
-				if _, ok := idToAllocations[deviceID]; !ok {
-					idToAllocations[deviceID] = make(util.ZoneAllocations, 0)
-				}
-
-				// Check if there's already an allocation for this pod UID
-				if hasExistingPodAllocation(idToAllocations[deviceID], entry.PodUID) {
-					continue
-				}
-
-				// Create resource list - quantity is 1 since each device entry represents one device
-				gpuResourceList := make(v1.ResourceList)
-				gpuResourceList[resourceName] = *resource.NewQuantity(1, resource.DecimalSI)
-
-				idToAllocations[deviceID] = append(idToAllocations[deviceID], &nodev1alpha1.Allocation{
-					Consumer: consumer,
-					Requests: &gpuResourceList,
-				})
-
-				general.Infof("added allocation from checkpoint: consumer=%s, container=%s, device=%s, numa=%d",
-					consumer, entry.ContainerName, deviceID, numaNode)
+		for _, deviceID := range entry.DeviceIDs {
+			if _, ok := idToAllocations[deviceID]; !ok {
+				idToAllocations[deviceID] = make(util.ZoneAllocations, 0)
 			}
+
+			// Check if there's already an allocation for this pod UID
+			if hasExistingPodAllocation(idToAllocations[deviceID], entry.PodUID) {
+				continue
+			}
+
+			// Create resource list - quantity is 1 since each device entry represents one device
+			gpuResourceList := make(v1.ResourceList)
+			gpuResourceList[resourceName] = *resource.NewQuantity(1, resource.DecimalSI)
+
+			idToAllocations[deviceID] = append(idToAllocations[deviceID], &nodev1alpha1.Allocation{
+				Consumer: consumer,
+				Requests: &gpuResourceList,
+			})
+
+			general.Infof("added allocation from checkpoint: consumer=%s, container=%s, device=%s",
+				consumer, entry.ContainerName, deviceID)
 		}
 	}
 
 	return nil
 }
 
-// addGPUZoneNodes adds the gpu zone nodes to the topology zone generator
+// addGPUZoneNodes adds the gpu zone nodes to the topology zone generator.
 func (p *gpuReporterPlugin) addGPUZoneNodes(deviceTopology *machine.DeviceTopology, generator *util.TopologyZoneGenerator) error {
 	if deviceTopology == nil {
 		return nil
@@ -662,7 +674,20 @@ func (p *gpuReporterPlugin) addGPUZoneNodes(deviceTopology *machine.DeviceTopolo
 
 	for id, device := range deviceTopology.Devices {
 		deviceNode := util.GenerateDeviceZoneNode(id, string(nodev1alpha1.TopologyTypeGPU))
-		for _, numaNode := range device.NumaNodes {
+
+		numaNodes := device.NumaNodes
+		// If a device has no NUMA nodes, it is attached under NUMA machine.FallbackNUMANodeID
+		// so its zone is still emitted; a warning log and a counter metric are recorded.
+		if len(numaNodes) == 0 {
+			general.Warningf("device %s has no NUMA nodes; defaulting to NUMA %d", id, machine.FallbackNUMANodeID)
+			if p.emitter != nil {
+				_ = p.emitter.StoreInt64(metricAddGPUZoneNodesFallbackNUMA, 1, metrics.MetricTypeNameCount,
+					metrics.MetricTag{Key: "device_id", Val: id})
+			}
+			numaNodes = []int{machine.FallbackNUMANodeID}
+		}
+
+		for _, numaNode := range numaNodes {
 			numaZoneNode := util.GenerateNumaZoneNode(numaNode)
 			err := generator.AddNode(&numaZoneNode, deviceNode)
 			if err != nil {

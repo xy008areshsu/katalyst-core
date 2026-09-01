@@ -20,14 +20,17 @@ import "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/crd"
 
 type QRMPluginConfiguration struct {
 	*CPUPluginConfiguration
+	*MemoryPluginConfiguration
 }
 
 func NewQRMPluginConfiguration() *QRMPluginConfiguration {
 	return &QRMPluginConfiguration{
-		CPUPluginConfiguration: NewCPUPluginConfiguration(),
+		CPUPluginConfiguration:    NewCPUPluginConfiguration(),
+		MemoryPluginConfiguration: NewMemoryPluginConfiguration(),
 	}
 }
 
 func (c *QRMPluginConfiguration) ApplyConfiguration(conf *crd.DynamicConfigCRD) {
 	c.CPUPluginConfiguration.ApplyConfiguration(conf)
+	c.MemoryPluginConfiguration.ApplyConfiguration(conf)
 }

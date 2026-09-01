@@ -34,6 +34,7 @@ import (
 	cpuconsts "github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/consts"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/calculator"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/cpuburst"
+	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/cpuidle"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/cpuweight"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/cpu/dynamicpolicy/state"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/util"
@@ -496,6 +497,25 @@ func (p *DynamicPolicy) syncCPUBurst(_ *coreconfig.Configuration,
 	err = cpuBurstManager.UpdateCPUBurst(p.conf, p.dynamicConfig)
 }
 
+// syncContainerCPUIdle is used to periodically set cpu idle for containers selected by pod annotations.
+func (p *DynamicPolicy) syncContainerCPUIdle(_ *coreconfig.Configuration,
+	_ interface{},
+	_ *dynamicconfig.DynamicAgentConfiguration,
+	_ metrics.MetricEmitter,
+	_ *metaserver.MetaServer,
+) {
+	general.Infof("exec syncContainerCPUIdle")
+
+	var err error
+
+	defer func() {
+		_ = general.UpdateHealthzStateByError(cpuconsts.SyncContainerCPUIdle, err)
+	}()
+
+	cpuIdleManager := cpuidle.GetManager(p.metaServer)
+	err = cpuIdleManager.UpdateContainerCPUIdle(p.conf)
+}
+
 func (p *DynamicPolicy) syncSystemExclusivePool(_ *coreconfig.Configuration,
 	_ interface{},
 	_ *dynamicconfig.DynamicAgentConfiguration,
@@ -526,8 +546,8 @@ func (p *DynamicPolicy) syncSystemExclusivePool(_ *coreconfig.Configuration,
 
 func (p *DynamicPolicy) reconcileSystemExclusivePools() error {
 	currentPools := p.listCurrentSystemExclusivePools()
-
 	expectedPools := p.getExpectedSystemExclusivePools()
+	p.emitSystemExclusivePoolSizes(currentPools, expectedPools)
 
 	toCreate, toUpdate, toDelete := p.calculateSystemExclusivePoolChanges(currentPools, expectedPools)
 
@@ -567,6 +587,47 @@ func (p *DynamicPolicy) getExpectedSystemExclusivePools() map[string]int {
 	}
 
 	return expectedPools
+}
+
+func (p *DynamicPolicy) emitSystemExclusivePoolSizes(currentPools map[string]*state.AllocationInfo, expectedPools map[string]int) {
+	if p.emitter == nil {
+		return
+	}
+
+	poolNames := sets.NewString()
+	for poolName := range expectedPools {
+		poolNames.Insert(poolName)
+	}
+	for poolName := range currentPools {
+		poolNames.Insert(poolName)
+	}
+
+	for _, poolName := range poolNames.List() {
+		poolSize, poolStatus := getSystemExclusivePoolMetricValueAndStatus(currentPools, expectedPools, poolName)
+		_ = p.emitter.StoreInt64(util.MetricNameSystemExclusivePoolSize, poolSize, metrics.MetricTypeNameRaw,
+			metrics.MetricTag{Key: "pool_name", Val: poolName},
+			metrics.MetricTag{Key: "status", Val: poolStatus})
+	}
+}
+
+func getSystemExclusivePoolMetricValueAndStatus(currentPools map[string]*state.AllocationInfo, expectedPools map[string]int, poolName string) (int64, string) {
+	expectedSize, expectedExists := expectedPools[poolName]
+	allocationInfo, actualExists := currentPools[poolName]
+	actualSize := 0
+	if actualExists {
+		actualSize = allocationInfo.AllocationResult.Size()
+	}
+
+	switch {
+	case expectedExists && actualExists && expectedSize == actualSize:
+		return int64(actualSize), "ready"
+	case expectedExists && !actualExists:
+		return 0, "absent"
+	case !expectedExists && actualExists:
+		return int64(actualSize), "stale"
+	default:
+		return int64(actualSize), "updating"
+	}
 }
 
 // calculateSystemExclusivePoolChanges calculates the system exclusive pool changes according to the current pools and expected pools
@@ -878,6 +939,6 @@ func (p *DynamicPolicy) syncCPUWeight(_ *coreconfig.Configuration,
 		_ = general.UpdateHealthzStateByError(cpuconsts.SyncCPUWeight, err)
 	}()
 
-	cpuWeightManager := cpuweight.GetManager(p.metaServer)
+	cpuWeightManager := cpuweight.GetManager(p.metaServer, p.emitter)
 	err = cpuWeightManager.UpdateCPUWeight(p.dynamicConfig)
 }

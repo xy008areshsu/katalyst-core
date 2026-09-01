@@ -23,4 +23,6 @@ const (
 
 const (
 	metricNameVMWatermarkScaleFactor = "async_handler_vm_watermark_scale_factor"
+	metricNameVMWatermarkBoostFactor = "async_handler_vm_watermark_boost_factor"
+	metricNameVMExtFragThreshold     = "async_handler_vm_extfrag_threshold"
 )

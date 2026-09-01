@@ -22,12 +22,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
 	cadvisorapi "github.com/google/cadvisor/info/v1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/metadata"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -44,6 +47,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/commonstate"
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/gpu/state"
 	"github.com/kubewharf/katalyst-core/pkg/config"
+	pkgconsts "github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
 	metaagent "github.com/kubewharf/katalyst-core/pkg/metaserver/agent"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/pod"
@@ -403,7 +407,7 @@ func TestGpuReporterPlugin_GetReportContent(t *testing.T) {
 			},
 			expectedSpec: []*nodev1alpha1.Property{
 				{
-					PropertyName:   propertyNameGPUTopology,
+					PropertyName:   pkgconsts.PropertyNameGPUTopology,
 					PropertyValues: []string{"numa"},
 				},
 			},
@@ -678,7 +682,7 @@ func TestGpuReporterPlugin_GetReportContent(t *testing.T) {
 			},
 			expectedSpec: []*nodev1alpha1.Property{
 				{
-					PropertyName:   propertyNameGPUTopology,
+					PropertyName:   pkgconsts.PropertyNameGPUTopology,
 					PropertyValues: []string{"pcie", "numa"},
 				},
 			},
@@ -970,7 +974,7 @@ func TestGpuReporterPlugin_GetReportContent(t *testing.T) {
 			},
 			expectedSpec: []*nodev1alpha1.Property{
 				{
-					PropertyName:   propertyNameGPUTopology,
+					PropertyName:   pkgconsts.PropertyNameGPUTopology,
 					PropertyValues: []string{"numa"},
 				},
 			},
@@ -1415,7 +1419,7 @@ func TestGpuReporterPlugin_GetReportContent(t *testing.T) {
 			expectedErr: false,
 			expectedSpec: []*nodev1alpha1.Property{
 				{
-					PropertyName:   propertyNameGPUTopology,
+					PropertyName:   pkgconsts.PropertyNameGPUTopology,
 					PropertyValues: []string{"pcie", "numa"},
 				},
 			},
@@ -1590,7 +1594,7 @@ func TestGpuReporterPlugin_GetReportContent(t *testing.T) {
 			},
 			expectedSpec: []*nodev1alpha1.Property{
 				{
-					PropertyName:   propertyNameGPUTopology,
+					PropertyName:   pkgconsts.PropertyNameGPUTopology,
 					PropertyValues: []string{"numa"},
 				},
 			},
@@ -1658,7 +1662,7 @@ func TestGpuReporterPlugin_GetReportContent(t *testing.T) {
 				},
 			},
 			machineState: buildMachineStateWithAllocatable(v1.ResourceName("test-gpu-resource"), map[string]float64{"gpu-0": 4, "gpu-1": 2}),
-			expectedSpec: []*nodev1alpha1.Property{{PropertyName: propertyNameGPUTopology, PropertyValues: []string{"numa"}}},
+			expectedSpec: []*nodev1alpha1.Property{{PropertyName: pkgconsts.PropertyNameGPUTopology, PropertyValues: []string{"numa"}}},
 			expectedStatus: []*nodev1alpha1.TopologyZone{
 				{
 					Type: nodev1alpha1.TopologyTypeSocket,
@@ -1729,7 +1733,7 @@ func TestGpuReporterPlugin_GetReportContent(t *testing.T) {
 					},
 				},
 			},
-			expectedSpec: []*nodev1alpha1.Property{{PropertyName: propertyNameGPUTopology, PropertyValues: []string{"numa"}}},
+			expectedSpec: []*nodev1alpha1.Property{{PropertyName: pkgconsts.PropertyNameGPUTopology, PropertyValues: []string{"numa"}}},
 			expectedStatus: []*nodev1alpha1.TopologyZone{
 				{
 					Type: nodev1alpha1.TopologyTypeSocket,
@@ -1758,6 +1762,61 @@ func TestGpuReporterPlugin_GetReportContent(t *testing.T) {
 			},
 		},
 		{
+			name: "Allocations are skipped when allocation DeviceName is not a GPU device",
+			deviceTopology: &machine.DeviceTopology{
+				PriorityDimensions: []string{"numa"},
+				Devices: map[string]machine.DeviceInfo{
+					"gpu-0": {
+						Health:     pluginapi.Healthy,
+						NumaNodes:  []int{0},
+						Dimensions: map[string]string{"numa": "0"},
+					},
+				},
+			},
+			machineTopology: []cadvisorapi.Node{{Id: 0, Cores: []cadvisorapi.Core{{SocketID: 0, Id: 0, Threads: []int{0, 4}}}}},
+			machineState: state.AllocationResourcesMap{
+				v1.ResourceName("test-gpu-resource"): state.AllocationMap{
+					"gpu-0": {
+						Allocatable: 1,
+						PodEntries: state.PodEntries{
+							"pod-uid-0": state.ContainerEntries{
+								"c0": &state.AllocationInfo{
+									AllocationMeta:      commonstate.AllocationMeta{PodUid: "pod-uid-0", PodNamespace: "default", PodName: "p0", ContainerName: "c0"},
+									DeviceName:          "not-a-gpu-device",
+									AllocatedAllocation: state.Allocation{Quantity: 1, NUMANodes: []int{0}},
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedSpec: []*nodev1alpha1.Property{{PropertyName: pkgconsts.PropertyNameGPUTopology, PropertyValues: []string{"numa"}}},
+			expectedStatus: []*nodev1alpha1.TopologyZone{
+				{
+					Type: nodev1alpha1.TopologyTypeSocket,
+					Name: "0",
+					Children: []*nodev1alpha1.TopologyZone{
+						{
+							Type: nodev1alpha1.TopologyTypeNuma,
+							Name: "0",
+							Children: []*nodev1alpha1.TopologyZone{
+								{
+									Type:       nodev1alpha1.TopologyTypeGPU,
+									Name:       "gpu-0",
+									Attributes: []nodev1alpha1.Attribute{{Name: "numa", Value: "0"}},
+									Resources: nodev1alpha1.Resources{
+										Allocatable: &v1.ResourceList{"test-gpu": resource.MustParse("1")},
+										Capacity:    &v1.ResourceList{"test-gpu": resource.MustParse("1")},
+									},
+									Allocations: []*nodev1alpha1.Allocation{},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
 			name:           "Merge resources across multiple device names for same device type",
 			gpuDeviceNames: []string{"test-gpu-a", "test-gpu-b"},
 			deviceTopologies: map[string]*machine.DeviceTopology{
@@ -1778,7 +1837,7 @@ func TestGpuReporterPlugin_GetReportContent(t *testing.T) {
 			},
 			machineTopology: []cadvisorapi.Node{{Id: 0, Cores: []cadvisorapi.Core{{SocketID: 0, Id: 0, Threads: []int{0, 4}}}}},
 			machineState:    buildMachineStateWithAllocatable(v1.ResourceName("test-gpu-resource"), map[string]float64{"gpu-0": 3}),
-			expectedSpec:    []*nodev1alpha1.Property{{PropertyName: propertyNameGPUTopology, PropertyValues: []string{"numa"}}},
+			expectedSpec:    []*nodev1alpha1.Property{{PropertyName: pkgconsts.PropertyNameGPUTopology, PropertyValues: []string{"numa"}}},
 			expectedStatus: []*nodev1alpha1.TopologyZone{
 				{
 					Type: nodev1alpha1.TopologyTypeSocket,
@@ -1862,7 +1921,10 @@ func TestGpuReporterPlugin_GetReportContent(t *testing.T) {
 			deviceTypeToNames := map[string]sets.String{string(resourceTypeName): sets.NewString(gpuDeviceNames...)}
 
 			stateGetter := func() state.State { return testState }
-			reporter, err := NewGPUReporter(metrics.DummyMetrics{}, generateTestMetaServer(tt.machineTopology), testConfig, topologyRegistry, stateGetter, deviceTypeToNames)
+			kubeletCheckpointManager, err := checkpointmanager.NewCheckpointManager(testConfig.KubeletDevicePluginPath)
+			require.NoError(t, err)
+			reporter, err := NewGPUReporter(metrics.DummyMetrics{}, generateTestMetaServer(tt.machineTopology), testConfig,
+				topologyRegistry, stateGetter, deviceTypeToNames, kubeletCheckpointManager)
 			assert.NoError(t, err)
 			reporterImpl, ok := reporter.(*gpuReporterImpl)
 			assert.True(t, ok)
@@ -1870,7 +1932,7 @@ func TestGpuReporterPlugin_GetReportContent(t *testing.T) {
 			assert.True(t, ok)
 			reporterPlugin, ok := pluginWrapper.GenericPlugin.(*gpuReporterPlugin)
 			assert.True(t, ok)
-			reporterPlugin.checkpointManager = &mockCheckpointManager{}
+			reporterPlugin.kubeletCheckpointManager = &mockCheckpointManager{}
 
 			reportContent, err := reporterPlugin.GetReportContent(context.Background(), nil)
 
@@ -1948,12 +2010,15 @@ func TestListAndWatchReportContent(t *testing.T) {
 		},
 	})
 
-	reporter, err := NewGPUReporter(metrics.DummyMetrics{}, metaServer, testConfig, topologyRegistry, stateGetter, deviceTypeToNames)
+	kubeletCheckpointManager, err := checkpointmanager.NewCheckpointManager(testConfig.KubeletDevicePluginPath)
+	require.NoError(t, err)
+	reporter, err := NewGPUReporter(metrics.DummyMetrics{}, metaServer, testConfig, topologyRegistry, stateGetter,
+		deviceTypeToNames, kubeletCheckpointManager)
 	assert.NoError(t, err)
 	reporterImpl := reporter.(*gpuReporterImpl)
 	pluginWrapper := reporterImpl.GenericPlugin.(*skeleton.PluginRegistrationWrapper)
 	reporterPlugin := pluginWrapper.GenericPlugin.(*gpuReporterPlugin)
-	reporterPlugin.checkpointManager = &mockCheckpointManager{}
+	reporterPlugin.kubeletCheckpointManager = &mockCheckpointManager{}
 	reporterPlugin.reportRetryInterval = 10 * time.Millisecond // Set a small interval for faster tests
 
 	_ = reporterPlugin.Start()
@@ -2055,12 +2120,15 @@ func TestListAndWatchReportContentRetry(t *testing.T) {
 		},
 	})
 
-	reporter, err := NewGPUReporter(metrics.DummyMetrics{}, metaServer, testConfig, topologyRegistry, stateGetter, deviceTypeToNames)
+	kubeletCheckpointManager, err := checkpointmanager.NewCheckpointManager(testConfig.KubeletDevicePluginPath)
+	require.NoError(t, err)
+	reporter, err := NewGPUReporter(metrics.DummyMetrics{}, metaServer, testConfig, topologyRegistry, stateGetter,
+		deviceTypeToNames, kubeletCheckpointManager)
 	assert.NoError(t, err)
 	reporterImpl := reporter.(*gpuReporterImpl)
 	pluginWrapper := reporterImpl.GenericPlugin.(*skeleton.PluginRegistrationWrapper)
 	reporterPlugin := pluginWrapper.GenericPlugin.(*gpuReporterPlugin)
-	reporterPlugin.checkpointManager = &mockCheckpointManager{}
+	reporterPlugin.kubeletCheckpointManager = &mockCheckpointManager{}
 	reporterPlugin.reportRetryInterval = 50 * time.Millisecond
 
 	_ = reporterPlugin.Start()
@@ -2094,6 +2162,195 @@ func TestListAndWatchReportContentRetry(t *testing.T) {
 	cancel()
 	err = <-errCh
 	assert.NoError(t, err)
+}
+
+func TestGpuReporterPlugin_getRDMAResourceProperty(t *testing.T) {
+	t.Parallel()
+
+	makeRegistry := func(gpuTopo, rdmaTopo *machine.DeviceTopology) *machine.DeviceTopologyRegistry {
+		reg := machine.NewDeviceTopologyRegistry(metrics.DummyMetrics{})
+		reg.RegisterDeviceTopologyProvider("gpu", machine.NewDeviceTopologyProvider())
+		reg.RegisterDeviceTopologyProvider("rdma", machine.NewDeviceTopologyProvider())
+		_ = reg.SetDeviceTopology("gpu", gpuTopo)
+		_ = reg.SetDeviceTopology("rdma", rdmaTopo)
+		return reg
+	}
+
+	gpuTopoSharedNuma := &machine.DeviceTopology{
+		Devices: map[string]machine.DeviceInfo{"gpu-0": {NumaNodes: []int{0}}},
+	}
+	rdmaTopoSharedNuma := &machine.DeviceTopology{
+		Devices: map[string]machine.DeviceInfo{"rdma-0": {NumaNodes: []int{0}}},
+	}
+	gpuTopoDisjoint := &machine.DeviceTopology{
+		Devices: map[string]machine.DeviceInfo{"gpu-0": {NumaNodes: []int{0}}},
+	}
+	rdmaTopoDisjoint := &machine.DeviceTopology{
+		Devices: map[string]machine.DeviceInfo{"rdma-0": {NumaNodes: []int{99}}},
+	}
+
+	// Dimension-based affinity: gpu and rdma share the same "pcie" dimension value.
+	gpuTopoSharedDimension := &machine.DeviceTopology{
+		Devices: map[string]machine.DeviceInfo{
+			"gpu-0": {Dimensions: machine.DeviceDimensions{"pcie": "0"}, NumaNodes: []int{5}},
+		},
+	}
+	rdmaTopoSharedDimension := &machine.DeviceTopology{
+		Devices: map[string]machine.DeviceInfo{
+			"rdma-0": {Dimensions: machine.DeviceDimensions{"pcie": "0"}, NumaNodes: []int{7}},
+		},
+	}
+
+	// Dimension-based: same dimension key, different values → no affinity.
+	gpuTopoMismatchedDimension := &machine.DeviceTopology{
+		Devices: map[string]machine.DeviceInfo{
+			"gpu-0": {Dimensions: machine.DeviceDimensions{"pcie": "0"}, NumaNodes: []int{5}},
+		},
+	}
+	rdmaTopoMismatchedDimension := &machine.DeviceTopology{
+		Devices: map[string]machine.DeviceInfo{
+			"rdma-0": {Dimensions: machine.DeviceDimensions{"pcie": "1"}, NumaNodes: []int{7}},
+		},
+	}
+
+	// Dimension-based: completely disjoint dimension keys → no affinity, and disjoint NUMA.
+	gpuTopoDifferentDimensionKey := &machine.DeviceTopology{
+		Devices: map[string]machine.DeviceInfo{
+			"gpu-0": {Dimensions: machine.DeviceDimensions{"socket": "0"}, NumaNodes: []int{5}},
+		},
+	}
+	rdmaTopoDifferentDimensionKey := &machine.DeviceTopology{
+		Devices: map[string]machine.DeviceInfo{
+			"rdma-0": {Dimensions: machine.DeviceDimensions{"pcie": "0"}, NumaNodes: []int{7}},
+		},
+	}
+
+	// Dimension match wins even when NUMA does not overlap.
+	gpuTopoDimensionOnly := &machine.DeviceTopology{
+		Devices: map[string]machine.DeviceInfo{
+			"gpu-0": {Dimensions: machine.DeviceDimensions{"socket": "1"}, NumaNodes: []int{0}},
+		},
+	}
+	rdmaTopoDimensionOnly := &machine.DeviceTopology{
+		Devices: map[string]machine.DeviceInfo{
+			"rdma-0": {Dimensions: machine.DeviceDimensions{"socket": "1"}, NumaNodes: []int{99}},
+		},
+	}
+
+	tests := []struct {
+		name     string
+		gpu      []string
+		rdma     []string
+		registry *machine.DeviceTopologyRegistry
+		expected *nodev1alpha1.Property
+	}{
+		{
+			name:     "affinity true",
+			gpu:      []string{"gpu"},
+			rdma:     []string{"rdma"},
+			registry: makeRegistry(gpuTopoSharedNuma, rdmaTopoSharedNuma),
+			expected: &nodev1alpha1.Property{PropertyName: pkgconsts.PropertyNameRDMAAffinityWithGPU, PropertyValues: []string{"true"}},
+		},
+		{
+			name:     "affinity false",
+			gpu:      []string{"gpu"},
+			rdma:     []string{"rdma"},
+			registry: makeRegistry(gpuTopoDisjoint, rdmaTopoDisjoint),
+			expected: &nodev1alpha1.Property{PropertyName: pkgconsts.PropertyNameRDMAAffinityWithGPU, PropertyValues: []string{"false"}},
+		},
+		{
+			name:     "dimension match true",
+			gpu:      []string{"gpu"},
+			rdma:     []string{"rdma"},
+			registry: makeRegistry(gpuTopoSharedDimension, rdmaTopoSharedDimension),
+			expected: &nodev1alpha1.Property{PropertyName: pkgconsts.PropertyNameRDMAAffinityWithGPU, PropertyValues: []string{"true"}},
+		},
+		{
+			name:     "dimension key matches but values differ false",
+			gpu:      []string{"gpu"},
+			rdma:     []string{"rdma"},
+			registry: makeRegistry(gpuTopoMismatchedDimension, rdmaTopoMismatchedDimension),
+			expected: &nodev1alpha1.Property{PropertyName: pkgconsts.PropertyNameRDMAAffinityWithGPU, PropertyValues: []string{"false"}},
+		},
+		{
+			name:     "different dimension keys false",
+			gpu:      []string{"gpu"},
+			rdma:     []string{"rdma"},
+			registry: makeRegistry(gpuTopoDifferentDimensionKey, rdmaTopoDifferentDimensionKey),
+			expected: &nodev1alpha1.Property{PropertyName: pkgconsts.PropertyNameRDMAAffinityWithGPU, PropertyValues: []string{"false"}},
+		},
+		{
+			name:     "dimension match without numa overlap true",
+			gpu:      []string{"gpu"},
+			rdma:     []string{"rdma"},
+			registry: makeRegistry(gpuTopoDimensionOnly, rdmaTopoDimensionOnly),
+			expected: &nodev1alpha1.Property{PropertyName: pkgconsts.PropertyNameRDMAAffinityWithGPU, PropertyValues: []string{"true"}},
+		},
+		{
+			name:     "rdma names empty returns nil",
+			gpu:      []string{"gpu"},
+			rdma:     nil,
+			registry: makeRegistry(gpuTopoSharedNuma, rdmaTopoSharedNuma),
+			expected: nil,
+		},
+		{
+			name:     "gpu names empty returns nil",
+			gpu:      nil,
+			rdma:     []string{"rdma"},
+			registry: makeRegistry(gpuTopoSharedNuma, rdmaTopoSharedNuma),
+			expected: nil,
+		},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := &gpuReporterPlugin{
+				gpuDeviceNames:         tc.gpu,
+				rdmaDeviceNames:        tc.rdma,
+				deviceTopologyRegistry: tc.registry,
+			}
+			got := p.getRDMAResourceProperty()
+			assert.Equal(t, tc.expected, got)
+		})
+	}
+}
+
+func TestGpuReporterPlugin_getResourcePropertyReportField_RDMAOnly(t *testing.T) {
+	t.Parallel()
+
+	gpuTopo := &machine.DeviceTopology{
+		Devices: map[string]machine.DeviceInfo{"gpu-0": {NumaNodes: []int{0}}},
+	}
+	rdmaTopo := &machine.DeviceTopology{
+		Devices: map[string]machine.DeviceInfo{"rdma-0": {NumaNodes: []int{0}}},
+	}
+
+	registry := machine.NewDeviceTopologyRegistry(metrics.DummyMetrics{})
+	registry.RegisterDeviceTopologyProvider("gpu", machine.NewDeviceTopologyProvider())
+	registry.RegisterDeviceTopologyProvider("rdma", machine.NewDeviceTopologyProvider())
+	_ = registry.SetDeviceTopology("gpu", gpuTopo)
+	_ = registry.SetDeviceTopology("rdma", rdmaTopo)
+
+	p := &gpuReporterPlugin{
+		gpuDeviceNames:         []string{"gpu"},
+		rdmaDeviceNames:        []string{"rdma"},
+		deviceTopologyRegistry: registry,
+	}
+
+	// latestDeviceTopology with no PriorityDimensions → gpu property is nil.
+	field, err := p.getResourcePropertyReportField(&machine.DeviceTopology{})
+	assert.NoError(t, err)
+	assert.NotNil(t, field)
+	assert.Equal(t, util.CNRFieldNameNodeResourceProperties, field.FieldName)
+
+	var properties []*nodev1alpha1.Property
+	err = json.Unmarshal(field.Value, &properties)
+	assert.NoError(t, err)
+	assert.Equal(t, []*nodev1alpha1.Property{
+		{PropertyName: pkgconsts.PropertyNameRDMAAffinityWithGPU, PropertyValues: []string{"true"}},
+	}, properties)
 }
 
 func TestHasExistingPodAllocation(t *testing.T) {
@@ -2176,7 +2433,7 @@ func TestAddStateAllocations(t *testing.T) {
 		},
 	}
 
-	p.addStateAllocations(idToAllocations, machineState)
+	p.addStateAllocations(nil, idToAllocations, machineState)
 
 	assert.Contains(t, idToAllocations, "gpu-1")
 	assert.Len(t, idToAllocations["gpu-1"], 1)
@@ -2204,7 +2461,7 @@ func TestAddKubeletCheckpointAllocations(t *testing.T) {
 		{
 			name: "get checkpoint fails",
 			p: &gpuReporterPlugin{
-				checkpointManager: &mockCheckpointManager{
+				kubeletCheckpointManager: &mockCheckpointManager{
 					getErr: fmt.Errorf("mock get error"),
 				},
 			},
@@ -2214,7 +2471,7 @@ func TestAddKubeletCheckpointAllocations(t *testing.T) {
 		{
 			name: "get checkpoint returns not found",
 			p: &gpuReporterPlugin{
-				checkpointManager: &mockCheckpointManager{
+				kubeletCheckpointManager: &mockCheckpointManager{
 					getErr: cpmerrors.ErrCheckpointNotFound,
 				},
 			},
@@ -2226,7 +2483,7 @@ func TestAddKubeletCheckpointAllocations(t *testing.T) {
 			p: &gpuReporterPlugin{
 				ctx:            context.TODO(),
 				gpuDeviceNames: []string{"test-resource"},
-				checkpointManager: &mockCheckpointManager{
+				kubeletCheckpointManager: &mockCheckpointManager{
 					checkpointData: checkpoint.New([]checkpoint.PodDevicesEntry{
 						{
 							PodUID:        "test-pod-uid",
@@ -2266,7 +2523,7 @@ func TestAddKubeletCheckpointAllocations(t *testing.T) {
 			p: &gpuReporterPlugin{
 				ctx:            context.TODO(),
 				gpuDeviceNames: []string{"test-resource-other"},
-				checkpointManager: &mockCheckpointManager{
+				kubeletCheckpointManager: &mockCheckpointManager{
 					checkpointData: checkpoint.New([]checkpoint.PodDevicesEntry{
 						{
 							PodUID:        "test-pod-uid",
@@ -2295,7 +2552,7 @@ func TestAddKubeletCheckpointAllocations(t *testing.T) {
 			p: &gpuReporterPlugin{
 				ctx:            context.TODO(),
 				gpuDeviceNames: []string{"test-resource"},
-				checkpointManager: &mockCheckpointManager{
+				kubeletCheckpointManager: &mockCheckpointManager{
 					checkpointData: checkpoint.New([]checkpoint.PodDevicesEntry{
 						{
 							PodUID:        "test-pod-uid",
@@ -2335,7 +2592,7 @@ func TestAddKubeletCheckpointAllocations(t *testing.T) {
 			p: &gpuReporterPlugin{
 				ctx:            context.TODO(),
 				gpuDeviceNames: []string{"test-resource"},
-				checkpointManager: &mockCheckpointManager{
+				kubeletCheckpointManager: &mockCheckpointManager{
 					checkpointData: checkpoint.New([]checkpoint.PodDevicesEntry{
 						{
 							PodUID:        "test-pod-uid",
@@ -2560,12 +2817,12 @@ func TestGpuReporterPlugin_GetZoneAllocations_KubeletCheckpointFailureEmitsMetri
 		emitter:                         emitter,
 		gpuDeviceNames:                  []string{"test-resource"},
 		enableKubeletCheckpointFallback: true,
-		checkpointManager: &mockCheckpointManager{
+		kubeletCheckpointManager: &mockCheckpointManager{
 			getErr: checkpointErr,
 		},
 	}
 
-	zoneAllocations, err := p.getZoneAllocations(state.AllocationResourcesMap{})
+	zoneAllocations, err := p.getZoneAllocations(map[string]*machine.DeviceTopology{}, state.AllocationResourcesMap{})
 	assert.Error(t, err)
 	assert.Nil(t, zoneAllocations)
 
@@ -2593,12 +2850,12 @@ func TestGpuReporterPlugin_GetZoneAllocations_KubeletCheckpointFailureNilEmitter
 		emitter:                         nil,
 		gpuDeviceNames:                  []string{"test-resource"},
 		enableKubeletCheckpointFallback: true,
-		checkpointManager: &mockCheckpointManager{
+		kubeletCheckpointManager: &mockCheckpointManager{
 			getErr: fmt.Errorf("checkpoint failure"),
 		},
 	}
 
-	zoneAllocations, err := p.getZoneAllocations(state.AllocationResourcesMap{})
+	zoneAllocations, err := p.getZoneAllocations(map[string]*machine.DeviceTopology{}, state.AllocationResourcesMap{})
 	assert.Error(t, err)
 	assert.Nil(t, zoneAllocations)
 }
@@ -2680,4 +2937,130 @@ func TestGpuReporterPlugin_StartEnsureKubeletDevicePluginPathFailureNilEmitter(t
 	err = p.Start()
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "ensure kubelet device plugin path")
+}
+
+func TestGpuReporterPlugin_addGPUZoneNodes(t *testing.T) {
+	t.Parallel()
+
+	numaSocketMap := map[util.ZoneNode]util.ZoneNode{
+		util.GenerateNumaZoneNode(0): util.GenerateSocketZoneNode(0),
+		util.GenerateNumaZoneNode(1): util.GenerateSocketZoneNode(0),
+	}
+
+	testCases := []struct {
+		name              string
+		topology          *machine.DeviceTopology
+		expectedParents   map[string][]int
+		expectFallbackIDs []string
+	}{
+		{
+			name:              "nil topology is a no-op",
+			topology:          nil,
+			expectedParents:   map[string][]int{},
+			expectFallbackIDs: nil,
+		},
+		{
+			name: "device with populated NumaNodes",
+			topology: &machine.DeviceTopology{
+				Devices: map[string]machine.DeviceInfo{
+					"gpu-0": {NumaNodes: []int{0}},
+				},
+			},
+			expectedParents:   map[string][]int{"gpu-0": {0}},
+			expectFallbackIDs: nil,
+		},
+		{
+			name: "device with nil NumaNodes falls back to NUMA 0",
+			topology: &machine.DeviceTopology{
+				Devices: map[string]machine.DeviceInfo{
+					"gpu-0": {NumaNodes: nil},
+				},
+			},
+			expectedParents:   map[string][]int{"gpu-0": {0}},
+			expectFallbackIDs: []string{"gpu-0"},
+		},
+		{
+			name: "device with empty NumaNodes slice falls back to NUMA 0",
+			topology: &machine.DeviceTopology{
+				Devices: map[string]machine.DeviceInfo{
+					"gpu-0": {NumaNodes: []int{}},
+				},
+			},
+			expectedParents:   map[string][]int{"gpu-0": {0}},
+			expectFallbackIDs: []string{"gpu-0"},
+		},
+		{
+			name: "mixed devices: populated + empty",
+			topology: &machine.DeviceTopology{
+				Devices: map[string]machine.DeviceInfo{
+					"gpu-0": {NumaNodes: []int{1}},
+					"gpu-1": {NumaNodes: nil},
+				},
+			},
+			expectedParents:   map[string][]int{"gpu-0": {1}, "gpu-1": {0}},
+			expectFallbackIDs: []string{"gpu-1"},
+		},
+	}
+
+	for _, tc := range testCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			generator, err := util.NewNumaSocketTopologyZoneGenerator(numaSocketMap)
+			assert.NoError(t, err)
+
+			emitter := newMockMetricsEmitter()
+			p := &gpuReporterPlugin{emitter: emitter}
+
+			err = p.addGPUZoneNodes(tc.topology, generator)
+			assert.NoError(t, err)
+
+			got := collectDeviceParents(t, generator)
+			assert.Equal(t, tc.expectedParents, got)
+
+			gotVals := emitter.storedInt64[metricAddGPUZoneNodesFallbackNUMA]
+			assert.Len(t, gotVals, len(tc.expectFallbackIDs))
+
+			gotTagIDs := make([]string, 0, len(emitter.storedTags[metricAddGPUZoneNodesFallbackNUMA]))
+			for _, tags := range emitter.storedTags[metricAddGPUZoneNodesFallbackNUMA] {
+				for _, tag := range tags {
+					if tag.Key == "device_id" {
+						gotTagIDs = append(gotTagIDs, tag.Val)
+					}
+				}
+			}
+			assert.ElementsMatch(t, tc.expectFallbackIDs, gotTagIDs)
+		})
+	}
+}
+
+// collectDeviceParents walks the topology zone tree produced by `generator` and
+// returns a mapping from each device zone's Name (= device id) to the sorted
+// list of NUMA IDs that appear as its parent in the tree.
+func collectDeviceParents(t *testing.T, generator *util.TopologyZoneGenerator) map[string][]int {
+	t.Helper()
+	zones := generator.GenerateTopologyZoneStatus(nil, nil, nil, nil, nil, nil)
+
+	out := map[string][]int{}
+	var walk func(parentNumaID *int, zs []*nodev1alpha1.TopologyZone)
+	walk = func(parentNumaID *int, zs []*nodev1alpha1.TopologyZone) {
+		for _, z := range zs {
+			var nextParent *int
+			if z.Type == nodev1alpha1.TopologyTypeNuma {
+				id, err := strconv.Atoi(z.Name)
+				assert.NoError(t, err)
+				nextParent = &id
+			} else if z.Type == nodev1alpha1.TopologyTypeGPU && parentNumaID != nil {
+				out[z.Name] = append(out[z.Name], *parentNumaID)
+			}
+			walk(nextParent, z.Children)
+		}
+	}
+	walk(nil, zones)
+
+	for k := range out {
+		sort.Ints(out[k])
+	}
+	return out
 }

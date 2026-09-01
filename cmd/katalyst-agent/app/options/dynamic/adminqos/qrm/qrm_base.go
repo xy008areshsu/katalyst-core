@@ -25,21 +25,25 @@ import (
 
 type QRMPluginOptions struct {
 	*CPUPluginOptions
+	*MemoryPluginOptions
 }
 
 func NewQRMPluginOptions() *QRMPluginOptions {
 	return &QRMPluginOptions{
-		CPUPluginOptions: NewCPUPluginOptions(),
+		CPUPluginOptions:    NewCPUPluginOptions(),
+		MemoryPluginOptions: NewMemoryPluginOptions(),
 	}
 }
 
 func (o *QRMPluginOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 	o.CPUPluginOptions.AddFlags(fss)
+	o.MemoryPluginOptions.AddFlags(fss)
 }
 
 func (o *QRMPluginOptions) ApplyTo(c *qrm.QRMPluginConfiguration) error {
 	var errList []error
 
 	errList = append(errList, o.CPUPluginOptions.ApplyTo(c.CPUPluginConfiguration))
+	errList = append(errList, o.MemoryPluginOptions.ApplyTo(c.MemoryPluginConfiguration))
 	return errors.NewAggregate(errList)
 }

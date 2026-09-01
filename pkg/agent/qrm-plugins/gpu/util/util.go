@@ -19,6 +19,7 @@ package util
 import (
 	"fmt"
 	"math"
+	"strings"
 
 	pkgerrors "github.com/pkg/errors"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -32,6 +33,29 @@ import (
 )
 
 var ErrNoAvailableVirtualGPUHints = pkgerrors.New("no available virtual gpu hints")
+
+// ParseGPUSelection returns the set of GPU device IDs the control-plane scheduler
+// has pre-selected for this pod, or nil if no usable selection annotation is present.
+// The annotation value is a comma-separated list of device IDs.
+func ParseGPUSelection(annotations map[string]string, key string) sets.String {
+	if key == "" {
+		return nil
+	}
+	raw, ok := annotations[key]
+	if !ok || raw == "" {
+		return nil
+	}
+	selected := sets.NewString()
+	for _, id := range strings.Split(raw, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			selected.Insert(id)
+		}
+	}
+	if selected.Len() == 0 {
+		return nil
+	}
+	return selected
+}
 
 func GetNUMANodesCountToFitGPUReq(
 	gpuReq float64, cpuTopology *machine.CPUTopology, gpuTopology *machine.DeviceTopology,
@@ -103,4 +127,29 @@ func GetGPUCount(req *pluginapi.ResourceRequest, deviceNames []string) (float64,
 	}
 
 	return gpuCount, gpuNames, nil
+}
+
+// ResolveResourceName takes in a resourceName and tries to find a mapping of resource type from deviceNameToTypeMap.
+// If no mapping is found, resourceName is returned if fallback is true. If fallback is false, an empty string is returned.
+func ResolveResourceName(deviceNameToTypeMap map[string]string, resourceName string, fallback bool) string {
+	resourceType, ok := deviceNameToTypeMap[resourceName]
+	if ok {
+		return resourceType
+	}
+	general.Infof("no device type found for resource %s", resourceName)
+	if fallback {
+		return resourceName
+	}
+	return ""
+}
+
+// FindDeviceRequest returns the *DeviceRequest from deviceReqs whose DeviceName
+// matches name, or nil if not found.
+func FindDeviceRequest(deviceReqs []*pluginapi.DeviceRequest, name string) *pluginapi.DeviceRequest {
+	for _, dr := range deviceReqs {
+		if dr.DeviceName == name {
+			return dr
+		}
+	}
+	return nil
 }

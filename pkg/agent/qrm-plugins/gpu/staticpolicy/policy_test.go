@@ -70,6 +70,8 @@ const (
 	testResourcePluginName      = "resource-plugin-stub"
 	testCustomDevicePluginName  = "custom-device-plugin-stub"
 	testCustomDevicePluginName2 = "custom-device-plugin-stub-2"
+	// RDMA device name used for tests so that RDMA default state generation succeeds
+	testRDMADeviceName = "rdma-stub"
 )
 
 func generateTestConfiguration(t *testing.T) *config.Configuration {
@@ -79,6 +81,8 @@ func generateTestConfiguration(t *testing.T) *config.Configuration {
 	conf.CheckpointManagerDir = tmpDir
 	conf.KubeletDevicePluginPath = tmpDir
 	conf.GPUDeviceNames = []string{testResourcePluginName} // Add default device name for tests
+	// Ensure RDMA generator has a device name to reference during InitState
+	conf.RDMADeviceNames = []string{testRDMADeviceName}
 
 	return conf
 }
@@ -185,6 +189,15 @@ func makeTestStaticPolicy(t *testing.T) *StaticPolicy {
 	err = staticPolicy.DeviceTopologyRegistry.SetDeviceTopology(testResourcePluginName, testDeviceTopology)
 	assert.NoError(t, err)
 
+	// Also set a minimal RDMA device topology to satisfy RDMA default state generation during InitState
+	rdmaDeviceTopology := &machine.DeviceTopology{
+		Devices: map[string]machine.DeviceInfo{
+			"rdma-1": {},
+		},
+	}
+	err = staticPolicy.DeviceTopologyRegistry.SetDeviceTopology(testRDMADeviceName, rdmaDeviceTopology)
+	assert.NoError(t, err)
+
 	return staticPolicy
 }
 
@@ -284,7 +297,7 @@ func TestStaticPolicy_RemovePod(t *testing.T) {
 
 	policy.DeviceTopologyRegistry.RegisterDeviceTopologyProvider(testResourcePluginName, deviceTopologyProviderStub)
 	policy.DefaultResourceStateGeneratorRegistry.RegisterResourceStateGenerator(testResourcePluginName,
-		state.NewGenericDefaultResourceStateGenerator([]string{testResourcePluginName}, policy.DeviceTopologyRegistry, 1))
+		state.NewGenericDefaultResourceStateGenerator([]string{testResourcePluginName}, policy.DeviceTopologyRegistry, 1, true))
 
 	testName := "test"
 	podUID := string(uuid.NewUUID())
@@ -338,7 +351,7 @@ func TestStaticPolicy_RemovePod_EnsureStateFails(t *testing.T) {
 	// DO NOT set device topology, so GetDeviceTopology will fail, which causes ensureState to fail
 	policy.DeviceTopologyRegistry.RegisterDeviceTopologyProvider(testResourcePluginName, deviceTopologyProviderStub)
 	policy.DefaultResourceStateGeneratorRegistry.RegisterResourceStateGenerator(testResourcePluginName,
-		state.NewGenericDefaultResourceStateGenerator([]string{testResourcePluginName}, policy.DeviceTopologyRegistry, 1))
+		state.NewGenericDefaultResourceStateGenerator([]string{testResourcePluginName}, policy.DeviceTopologyRegistry, 1, true))
 
 	policy.SetState(nil)
 
@@ -686,7 +699,7 @@ func TestStaticPolicy_GetTopologyAwareAllocatableResources_EnsureStateFails(t *t
 	// DO NOT set device topology, so GetDeviceTopology will fail, which causes ensureState to fail
 	policy.DeviceTopologyRegistry.RegisterDeviceTopologyProvider(testResourcePluginName, deviceTopologyProviderStub)
 	policy.DefaultResourceStateGeneratorRegistry.RegisterResourceStateGenerator(testResourcePluginName,
-		state.NewGenericDefaultResourceStateGenerator([]string{testResourcePluginName}, policy.DeviceTopologyRegistry, 1))
+		state.NewGenericDefaultResourceStateGenerator([]string{testResourcePluginName}, policy.DeviceTopologyRegistry, 1, true))
 
 	policy.SetState(nil)
 
@@ -952,5 +965,80 @@ func registerGeneratorWithTopology(t *testing.T, policy *StaticPolicy, resourceN
 
 	policy.DeviceTopologyRegistry.RegisterDeviceTopologyProvider(resourceName, deviceTopologyProviderStub)
 	policy.DefaultResourceStateGeneratorRegistry.RegisterResourceStateGenerator(resourceName,
-		state.NewGenericDefaultResourceStateGenerator([]string{resourceName}, policy.DeviceTopologyRegistry, 1))
+		state.NewGenericDefaultResourceStateGenerator([]string{resourceName}, policy.DeviceTopologyRegistry, 1, true))
+}
+
+func TestStaticPolicy_GetAssociatedDeviceTopologyHints_EmitsFailureMetric(t *testing.T) {
+	t.Parallel()
+
+	// Case 1: unknown device name causes ensureState to fail and the failure metric to be emitted
+	// with the request's device_name and accompany_resource_name tags.
+	policy := makeTestStaticPolicy(t)
+	emitter := newMockMetricsEmitter()
+	policy.emitter = emitter
+
+	policy.RegisterResourcePlugin(resourceplugin.NewResourcePluginStub(policy.BasePlugin))
+	policy.RegisterCustomDevicePlugin(customdeviceplugin.NewCustomDevicePluginStub(policy.BasePlugin))
+	registerGeneratorWithTopology(t, policy, testResourcePluginName)
+	registerGeneratorWithTopology(t, policy, testCustomDevicePluginName)
+
+	unknownDeviceName := "unknown-device"
+	req := &pluginapi.AssociatedDeviceRequest{
+		DeviceName:            unknownDeviceName,
+		AccompanyResourceName: testResourcePluginName,
+	}
+
+	resp, err := policy.GetAssociatedDeviceTopologyHints(context.Background(), req)
+	assert.Error(t, err)
+	assert.Nil(t, resp)
+
+	vals := emitter.storedInt64[util.MetricNameGetAssociatedDeviceTopologyHintsFailed]
+	assert.Equal(t, []int64{1}, vals, "expected failure metric to be emitted exactly once")
+
+	tagsList := emitter.storedTags[util.MetricNameGetAssociatedDeviceTopologyHintsFailed]
+	assert.Len(t, tagsList, 1)
+
+	tagMap := make(map[string]string)
+	for _, tag := range tagsList[0] {
+		tagMap[tag.Key] = tag.Val
+	}
+	assert.Equal(t, unknownDeviceName, tagMap["device_name"])
+	assert.Equal(t, testResourcePluginName, tagMap["accompany_resource_name"])
+	assert.NotEmpty(t, tagMap["error_message"])
+
+	// Case 2: nil request returns an error but must NOT emit the failure metric
+	// (defer is registered after the nil-guard, matching AllocateAssociatedDevice).
+	policyNil := makeTestStaticPolicy(t)
+	emitterNil := newMockMetricsEmitter()
+	policyNil.emitter = emitterNil
+
+	respNil, errNil := policyNil.GetAssociatedDeviceTopologyHints(context.Background(), nil)
+	assert.Error(t, errNil)
+	assert.Nil(t, respNil)
+	assert.Empty(t, emitterNil.storedInt64[util.MetricNameGetAssociatedDeviceTopologyHintsFailed])
+}
+
+func TestStaticPolicy_GetAssociatedDeviceTopologyHints_SuccessDoesNotEmitFailureMetric(t *testing.T) {
+	t.Parallel()
+
+	policy := makeTestStaticPolicy(t)
+	emitter := newMockMetricsEmitter()
+	policy.emitter = emitter
+
+	policy.RegisterResourcePlugin(resourceplugin.NewResourcePluginStub(policy.BasePlugin))
+	policy.RegisterCustomDevicePlugin(customdeviceplugin.NewCustomDevicePluginStub(policy.BasePlugin))
+	registerGeneratorWithTopology(t, policy, testResourcePluginName)
+	registerGeneratorWithTopology(t, policy, testCustomDevicePluginName)
+
+	req := &pluginapi.AssociatedDeviceRequest{
+		DeviceName:            testCustomDevicePluginName,
+		AccompanyResourceName: testResourcePluginName,
+	}
+
+	resp, err := policy.GetAssociatedDeviceTopologyHints(context.Background(), req)
+	assert.NoError(t, err)
+	assert.NotNil(t, resp)
+
+	assert.Empty(t, emitter.storedInt64[util.MetricNameGetAssociatedDeviceTopologyHintsFailed],
+		"failure metric must not be emitted on the success path")
 }

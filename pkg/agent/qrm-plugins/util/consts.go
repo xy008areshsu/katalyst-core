@@ -33,6 +33,7 @@ const (
 	MetricNameAllocateAccompanyResourceFailed         = "allocate_accompany_resource_failed"
 	MetricNameAllocateAssociatedDeviceDuration        = "allocate_associated_device_duration"
 	MetricNameAllocateAssociatedDeviceFailed          = "allocate_associated_device_failed"
+	MetricNameGetAssociatedDeviceTopologyHintsFailed  = "get_associated_device_topology_hints_failed"
 	MetricNameAllocateFilterDuration                  = "allocate_filter_duration"
 	MetricNameAllocateSortDuration                    = "allocate_sort_duration"
 	MetricNameAllocateBindDuration                    = "allocate_bind_duration"
@@ -51,6 +52,8 @@ const (
 	MetricNameGetMemBWPreferenceFailed    = "get_mem_bw_preference_failed"
 	MetricNameGetNUMAAllocatedMemBWFailed = "get_numa_allocated_mem_bw_failed"
 	MetricNameSetExclusiveIRQCPUSize      = "set_exclusive_irq_cpu_size"
+	MetricNameCPUWeightSucceedShares      = "cpu_weight_succeed_shares"
+	MetricNameSystemExclusivePoolSize     = "system_exclusive_pool_size"
 
 	// metrics for memory plugin
 	MetricNameMemSetInvalid                           = "memset_invalid"
@@ -64,6 +67,7 @@ const (
 	MetricNameMemoryHandleAdvisorCPUSetMems           = "memory_handle_advisor_cpuset_mems"
 	MetricNameMemoryHandlerAdvisorMemoryOffload       = "memory_handler_advisor_memory_offloading"
 	MetricNameMemoryHandlerAdvisorDyingMemcgReclaim   = "memory_handler_advisor_dying_memcg_reclaim"
+	MetricNameMemoryHandlerAdvisorMemoryOffloadTime   = "memory_handler_advisor_memory_offloading_time"
 	MetricNameMemoryHandlerAdvisorMemoryNUMAHeadroom  = "memory_handler_advisor_memory_numa_headroom"
 	MetricNameMemoryOOMPriorityDeleteFailed           = "memory_oom_priority_delete_failed"
 	MetricNameMemoryOOMPriorityUpdateFailed           = "memory_oom_priority_update_failed"
