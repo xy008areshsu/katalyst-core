@@ -32,9 +32,8 @@ import (
 	memconsts "github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/memory/consts"
 	coreconfig "github.com/kubewharf/katalyst-core/pkg/config"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent"
-	configagent "github.com/kubewharf/katalyst-core/pkg/config/agent"
 	dynamicconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic"
-	"github.com/kubewharf/katalyst-core/pkg/config/agent/qrm"
+	dynamicqrm "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/adminqos/qrm"
 	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
 	metaagent "github.com/kubewharf/katalyst-core/pkg/metaserver/agent"
@@ -48,22 +47,29 @@ import (
 
 var setMemTHPTestMu sync.Mutex
 
-func makeTHPConf(defaultConfig string, threshold int) *coreconfig.Configuration {
+func makeTHPConf(defaultConfig string, threshold int) (*coreconfig.Configuration, *dynamicconfig.DynamicAgentConfiguration) {
+	dynamicConf := dynamicconfig.NewDynamicAgentConfiguration()
+	dynamicConf.GetDynamicConfiguration().FragMemConfiguration.EnableFragMem = true
+	dynamicConf.GetDynamicConfiguration().FragMemConfiguration.THPDefaultConfig = defaultConfig
+	dynamicConf.GetDynamicConfiguration().FragMemConfiguration.THPHighOrderScoreThreshold = threshold
+
 	return &coreconfig.Configuration{
 		AgentConfiguration: &agent.AgentConfiguration{
-			StaticAgentConfiguration: &configagent.StaticAgentConfiguration{
-				QRMPluginsConfiguration: &qrm.QRMPluginsConfiguration{
-					MemoryQRMPluginConfig: &qrm.MemoryQRMPluginConfig{
-						FragMemOptions: qrm.FragMemOptions{
-							EnableSettingFragMem:       true,
-							THPDefaultConfig:           defaultConfig,
-							THPHighOrderScoreThreshold: threshold,
-						},
-					},
-				},
-			},
+			DynamicAgentConfiguration: dynamicConf,
 		},
-	}
+	}, dynamicConf
+}
+
+func makeFragMemCoreConf(enable bool, score int) (*coreconfig.Configuration, *dynamicconfig.DynamicAgentConfiguration) {
+	dynamicConf := dynamicconfig.NewDynamicAgentConfiguration()
+	dynamicConf.GetDynamicConfiguration().FragMemConfiguration.EnableFragMem = enable
+	dynamicConf.GetDynamicConfiguration().FragMemConfiguration.MemFragScoreAsync = score
+
+	return &coreconfig.Configuration{
+		AgentConfiguration: &agent.AgentConfiguration{
+			DynamicAgentConfiguration: dynamicConf,
+		},
+	}, dynamicConf
 }
 
 func makeMetaServer() (*metaserver.MetaServer, error) {
@@ -85,164 +91,106 @@ func makeMetaServer() (*metaserver.MetaServer, error) {
 
 func TestSetMemCompact(t *testing.T) {
 	t.Parallel()
-	SetMemCompact(&coreconfig.Configuration{
-		AgentConfiguration: &agent.AgentConfiguration{
-			StaticAgentConfiguration: &configagent.StaticAgentConfiguration{
-				QRMPluginsConfiguration: &qrm.QRMPluginsConfiguration{
-					MemoryQRMPluginConfig: &qrm.MemoryQRMPluginConfig{
-						FragMemOptions: qrm.FragMemOptions{
-							EnableSettingFragMem: false,
-						},
-					},
-				},
-			},
-		},
-	}, nil, &dynamicconfig.DynamicAgentConfiguration{}, nil, nil)
+	conf, dynamicConf := makeFragMemCoreConf(false, 0)
+	SetMemCompact(conf, nil, dynamicConf, nil, nil)
 
-	SetMemCompact(&coreconfig.Configuration{
-		AgentConfiguration: &agent.AgentConfiguration{
-			StaticAgentConfiguration: &configagent.StaticAgentConfiguration{
-				QRMPluginsConfiguration: &qrm.QRMPluginsConfiguration{
-					MemoryQRMPluginConfig: &qrm.MemoryQRMPluginConfig{
-						FragMemOptions: qrm.FragMemOptions{
-							EnableSettingFragMem: true,
-						},
-					},
-				},
-			},
-		},
-	}, nil, &dynamicconfig.DynamicAgentConfiguration{}, metrics.DummyMetrics{}, nil)
+	conf, dynamicConf = makeFragMemCoreConf(true, 0)
+	SetMemCompact(conf, nil, dynamicConf, metrics.DummyMetrics{}, nil)
 
-	SetMemCompact(&coreconfig.Configuration{
-		AgentConfiguration: &agent.AgentConfiguration{
-			StaticAgentConfiguration: &configagent.StaticAgentConfiguration{
-				QRMPluginsConfiguration: &qrm.QRMPluginsConfiguration{
-					MemoryQRMPluginConfig: &qrm.MemoryQRMPluginConfig{
-						FragMemOptions: qrm.FragMemOptions{
-							EnableSettingFragMem: true,
-						},
-					},
-				},
-			},
-		},
-	}, metrics.DummyMetrics{}, &dynamicconfig.DynamicAgentConfiguration{}, metrics.DummyMetrics{}, nil)
+	conf, dynamicConf = makeFragMemCoreConf(true, 0)
+	SetMemCompact(conf, metrics.DummyMetrics{}, dynamicConf, metrics.DummyMetrics{}, nil)
 
 	metaServer, err := makeMetaServer()
 	assert.NoError(t, err)
 	metaServer.PodFetcher = &pod.PodFetcherStub{PodList: []*v1.Pod{}}
-	SetMemCompact(&coreconfig.Configuration{
-		AgentConfiguration: &agent.AgentConfiguration{
-			StaticAgentConfiguration: &configagent.StaticAgentConfiguration{
-				QRMPluginsConfiguration: &qrm.QRMPluginsConfiguration{
-					MemoryQRMPluginConfig: &qrm.MemoryQRMPluginConfig{
-						FragMemOptions: qrm.FragMemOptions{
-							EnableSettingFragMem: true,
-						},
-					},
-				},
-			},
-		},
-	}, metrics.DummyMetrics{}, &dynamicconfig.DynamicAgentConfiguration{}, metrics.DummyMetrics{}, metaServer)
+	conf, dynamicConf = makeFragMemCoreConf(true, 0)
+	SetMemCompact(conf, metrics.DummyMetrics{}, dynamicConf, metrics.DummyMetrics{}, metaServer)
 
-	SetMemCompact(&coreconfig.Configuration{
-		AgentConfiguration: &agent.AgentConfiguration{
-			StaticAgentConfiguration: &configagent.StaticAgentConfiguration{
-				QRMPluginsConfiguration: &qrm.QRMPluginsConfiguration{
-					MemoryQRMPluginConfig: &qrm.MemoryQRMPluginConfig{
-						FragMemOptions: qrm.FragMemOptions{
-							EnableSettingFragMem: false,
-						},
-					},
-				},
-			},
-		},
-	}, metrics.DummyMetrics{}, &dynamicconfig.DynamicAgentConfiguration{}, metrics.DummyMetrics{}, metaServer)
+	conf, dynamicConf = makeFragMemCoreConf(false, 0)
+	SetMemCompact(conf, metrics.DummyMetrics{}, dynamicConf, metrics.DummyMetrics{}, metaServer)
 
-	SetMemCompact(&coreconfig.Configuration{
-		AgentConfiguration: &agent.AgentConfiguration{
-			StaticAgentConfiguration: &configagent.StaticAgentConfiguration{
-				QRMPluginsConfiguration: &qrm.QRMPluginsConfiguration{
-					MemoryQRMPluginConfig: &qrm.MemoryQRMPluginConfig{
-						FragMemOptions: qrm.FragMemOptions{
-							EnableSettingFragMem: true,
-							SetMemFragScoreAsync: 80,
-						},
-					},
-				},
-			},
-		},
-	}, metrics.DummyMetrics{}, &dynamicconfig.DynamicAgentConfiguration{}, metrics.DummyMetrics{}, metaServer)
+	conf, dynamicConf = makeFragMemCoreConf(true, 80)
+	SetMemCompact(conf, metrics.DummyMetrics{}, dynamicConf, metrics.DummyMetrics{}, metaServer)
 }
 
 func TestSetMemTHP(t *testing.T) {
 	t.Parallel()
 
-	// This test mutates package-level vars (thpEnabledPath), so serialize it.
+	// This test mutates package-level vars (thpEnabledPath/thpShmemEnabledPath), so serialize it.
 	setMemTHPTestMu.Lock()
 	defer setMemTHPTestMu.Unlock()
 
 	general.RegisterReportCheck(memconsts.SetMemTHP, 0, general.HealthzCheckStateNotReady)
 
-	SetMemTHP(&coreconfig.Configuration{
-		AgentConfiguration: &agent.AgentConfiguration{
-			StaticAgentConfiguration: &configagent.StaticAgentConfiguration{
-				QRMPluginsConfiguration: &qrm.QRMPluginsConfiguration{
-					MemoryQRMPluginConfig: &qrm.MemoryQRMPluginConfig{
-						FragMemOptions: qrm.FragMemOptions{
-							EnableSettingFragMem: false,
-						},
-					},
-				},
-			},
-		},
-	}, nil, &dynamicconfig.DynamicAgentConfiguration{}, nil, nil)
+	conf, dynamicConf := makeFragMemCoreConf(false, 0)
+	SetMemTHP(conf, nil, dynamicConf, nil, nil)
 
 	// THPDefaultConfig empty: skip THP tuning entirely.
-	SetMemTHP(&coreconfig.Configuration{
-		AgentConfiguration: &agent.AgentConfiguration{
-			StaticAgentConfiguration: &configagent.StaticAgentConfiguration{
-				QRMPluginsConfiguration: &qrm.QRMPluginsConfiguration{
-					MemoryQRMPluginConfig: &qrm.MemoryQRMPluginConfig{
-						FragMemOptions: qrm.FragMemOptions{
-							EnableSettingFragMem: true,
-							THPDefaultConfig:     "",
-						},
-					},
-				},
-			},
-		},
-	}, nil, &dynamicconfig.DynamicAgentConfiguration{}, nil, nil)
+	conf, dynamicConf = makeTHPConf("", 85)
+	SetMemTHP(conf, nil, dynamicConf, nil, nil)
 
 	// THPDefaultConfig=never: fast-path to disable THP directly.
-	oldPath := thpEnabledPath
+	oldEnabledPath := thpEnabledPath
+	oldShmemPath := thpShmemEnabledPath
 	f := createTempFile(t, "always [madvise] never\n")
+	shmemFile := createTempFile(t, "always within_size [advise] never deny force\n")
 	defer os.Remove(f)
-	defer func() { thpEnabledPath = oldPath }()
+	defer os.Remove(shmemFile)
+	defer func() {
+		thpEnabledPath = oldEnabledPath
+		thpShmemEnabledPath = oldShmemPath
+	}()
 	thpEnabledPath = f
+	thpShmemEnabledPath = shmemFile
 
-	SetMemTHP(&coreconfig.Configuration{
-		AgentConfiguration: &agent.AgentConfiguration{
-			StaticAgentConfiguration: &configagent.StaticAgentConfiguration{
-				QRMPluginsConfiguration: &qrm.QRMPluginsConfiguration{
-					MemoryQRMPluginConfig: &qrm.MemoryQRMPluginConfig{
-						FragMemOptions: qrm.FragMemOptions{
-							EnableSettingFragMem: true,
-							THPDefaultConfig:     "never",
-						},
-					},
-				},
-			},
-		},
-	}, nil, &dynamicconfig.DynamicAgentConfiguration{}, nil, nil)
+	conf, dynamicConf = makeTHPConf("never", 85)
+	SetMemTHP(conf, nil, dynamicConf, nil, nil)
 
 	b, rerr := os.ReadFile(f)
 	assert.NoError(t, rerr)
 	assert.Equal(t, "never\n", string(b))
+	b, rerr = os.ReadFile(shmemFile)
+	assert.NoError(t, rerr)
+	assert.Equal(t, "deny\n", string(b))
 
 	res := general.GetRegisterReadinessCheckResult()
 	check, ok := res[general.HealthzCheckName(memconsts.SetMemTHP)]
 	assert.True(t, ok)
 	assert.True(t, check.Ready)
+}
+
+func TestSetMemTHP_HotUpdateEnableFragMem(t *testing.T) {
+	t.Parallel()
+
+	setMemTHPTestMu.Lock()
+	defer setMemTHPTestMu.Unlock()
+
+	oldPath := thpEnabledPath
+	defer func() { thpEnabledPath = oldPath }()
+
+	thpFile := createTempFile(t, "always [madvise] never\n")
+	defer os.Remove(thpFile)
+	thpEnabledPath = thpFile
+
+	conf, dynamicConf := makeFragMemCoreConf(false, 0)
+	dynamicConf.GetDynamicConfiguration().FragMemConfiguration.THPDefaultConfig = "never"
+
+	SetMemTHP(conf, nil, dynamicConf, nil, nil)
+
+	content, err := os.ReadFile(thpFile)
+	assert.NoError(t, err)
+	assert.Equal(t, "always [madvise] never\n", string(content))
+
+	updatedConf := dynamicconfig.NewConfiguration()
+	updatedConf.FragMemConfiguration.EnableFragMem = true
+	updatedConf.FragMemConfiguration.THPDefaultConfig = "never"
+	dynamicConf.SetDynamicConfiguration(updatedConf)
+
+	SetMemTHP(conf, nil, dynamicConf, nil, nil)
+
+	content, err = os.ReadFile(thpFile)
+	assert.NoError(t, err)
+	assert.Equal(t, "never\n", string(content))
 }
 
 func TestSetMemTHPNilConf(t *testing.T) {
@@ -262,8 +210,8 @@ func TestSetMemTHPNilEmitter(t *testing.T) {
 	defer setMemTHPTestMu.Unlock()
 
 	general.RegisterReportCheck(memconsts.SetMemTHP, 0, general.HealthzCheckStateNotReady)
-	conf := makeTHPConf("madvise", 85)
-	SetMemTHP(conf, nil, &dynamicconfig.DynamicAgentConfiguration{}, nil, &metaserver.MetaServer{})
+	conf, dynamicConf := makeTHPConf("madvise", 85)
+	SetMemTHP(conf, nil, dynamicConf, nil, &metaserver.MetaServer{})
 }
 
 func TestSetMemTHPNilMetaServer(t *testing.T) {
@@ -273,8 +221,8 @@ func TestSetMemTHPNilMetaServer(t *testing.T) {
 	defer setMemTHPTestMu.Unlock()
 
 	general.RegisterReportCheck(memconsts.SetMemTHP, 0, general.HealthzCheckStateNotReady)
-	conf := makeTHPConf("madvise", 85)
-	SetMemTHP(conf, nil, &dynamicconfig.DynamicAgentConfiguration{}, metrics.DummyMetrics{}, nil)
+	conf, dynamicConf := makeTHPConf("madvise", 85)
+	SetMemTHP(conf, nil, dynamicConf, metrics.DummyMetrics{}, nil)
 }
 
 func TestDoMemTHPDisable(t *testing.T) {
@@ -283,12 +231,19 @@ func TestDoMemTHPDisable(t *testing.T) {
 	setMemTHPTestMu.Lock()
 	defer setMemTHPTestMu.Unlock()
 
-	oldPath := thpEnabledPath
-	defer func() { thpEnabledPath = oldPath }()
+	oldEnabledPath := thpEnabledPath
+	oldShmemPath := thpShmemEnabledPath
+	defer func() {
+		thpEnabledPath = oldEnabledPath
+		thpShmemEnabledPath = oldShmemPath
+	}()
 
 	thpFile := createTempFile(t, "always [madvise] never\n")
+	shmemFile := createTempFile(t, "always within_size [advise] never deny force\n")
 	defer os.Remove(thpFile)
+	defer os.Remove(shmemFile)
 	thpEnabledPath = thpFile
+	thpShmemEnabledPath = shmemFile
 
 	metaServer, err := makeMetaServer()
 	assert.NoError(t, err)
@@ -297,12 +252,16 @@ func TestDoMemTHPDisable(t *testing.T) {
 	mf.SetNumaMetric(0, consts.MetricMemFragHighOrderScoreNuma, utilmetric.MetricData{Value: 90, Time: &now})
 	mf.SetNumaMetric(1, consts.MetricMemFragHighOrderScoreNuma, utilmetric.MetricData{Value: 10, Time: &now})
 
-	err = doMemTHP(makeTHPConf("madvise", 85), metaServer, metrics.DummyMetrics{})
+	conf := &dynamicqrm.FragMemConfiguration{EnableFragMem: true, THPDefaultConfig: "madvise", THPHighOrderScoreThreshold: 85}
+	err = doMemTHP(conf, metaServer, metrics.DummyMetrics{})
 	assert.NoError(t, err)
 
 	b, rerr := os.ReadFile(thpFile)
 	assert.NoError(t, rerr)
 	assert.Equal(t, "never\n", string(b))
+	b, rerr = os.ReadFile(shmemFile)
+	assert.NoError(t, rerr)
+	assert.Equal(t, "deny\n", string(b))
 }
 
 func TestDoMemTHPEnable(t *testing.T) {
@@ -311,12 +270,19 @@ func TestDoMemTHPEnable(t *testing.T) {
 	setMemTHPTestMu.Lock()
 	defer setMemTHPTestMu.Unlock()
 
-	oldPath := thpEnabledPath
-	defer func() { thpEnabledPath = oldPath }()
+	oldEnabledPath := thpEnabledPath
+	oldShmemPath := thpShmemEnabledPath
+	defer func() {
+		thpEnabledPath = oldEnabledPath
+		thpShmemEnabledPath = oldShmemPath
+	}()
 
 	thpFile := createTempFile(t, "always madvise [never]\n")
+	shmemFile := createTempFile(t, "always within_size advise [never] deny force\n")
 	defer os.Remove(thpFile)
+	defer os.Remove(shmemFile)
 	thpEnabledPath = thpFile
+	thpShmemEnabledPath = shmemFile
 
 	metaServer, err := makeMetaServer()
 	assert.NoError(t, err)
@@ -325,12 +291,16 @@ func TestDoMemTHPEnable(t *testing.T) {
 	mf.SetNumaMetric(0, consts.MetricMemFragHighOrderScoreNuma, utilmetric.MetricData{Value: 10, Time: &now})
 	mf.SetNumaMetric(1, consts.MetricMemFragHighOrderScoreNuma, utilmetric.MetricData{Value: 10, Time: &now})
 
-	err = doMemTHP(makeTHPConf("madvise", 85), metaServer, metrics.DummyMetrics{})
+	conf := &dynamicqrm.FragMemConfiguration{EnableFragMem: true, THPDefaultConfig: "madvise", THPHighOrderScoreThreshold: 85}
+	err = doMemTHP(conf, metaServer, metrics.DummyMetrics{})
 	assert.NoError(t, err)
 
 	b, rerr := os.ReadFile(thpFile)
 	assert.NoError(t, rerr)
 	assert.Equal(t, "madvise\n", string(b))
+	b, rerr = os.ReadFile(shmemFile)
+	assert.NoError(t, rerr)
+	assert.Equal(t, "advise\n", string(b))
 }
 
 func TestDoMemTHPEnableSkippedDueToMissingOrders(t *testing.T) {
@@ -339,12 +309,19 @@ func TestDoMemTHPEnableSkippedDueToMissingOrders(t *testing.T) {
 	setMemTHPTestMu.Lock()
 	defer setMemTHPTestMu.Unlock()
 
-	oldPath := thpEnabledPath
-	defer func() { thpEnabledPath = oldPath }()
+	oldEnabledPath := thpEnabledPath
+	oldShmemPath := thpShmemEnabledPath
+	defer func() {
+		thpEnabledPath = oldEnabledPath
+		thpShmemEnabledPath = oldShmemPath
+	}()
 
 	thpFile := createTempFile(t, "never\n")
+	shmemFile := createTempFile(t, "never\n")
 	defer os.Remove(thpFile)
+	defer os.Remove(shmemFile)
 	thpEnabledPath = thpFile
+	thpShmemEnabledPath = shmemFile
 
 	metaServer, err := makeMetaServer()
 	assert.NoError(t, err)
@@ -353,10 +330,14 @@ func TestDoMemTHPEnableSkippedDueToMissingOrders(t *testing.T) {
 	// Only set metric for NUMA 0. NUMA 1 is missing, so enable should be skipped.
 	mf.SetNumaMetric(0, consts.MetricMemFragHighOrderScoreNuma, utilmetric.MetricData{Value: 10, Time: &now})
 
-	err = doMemTHP(makeTHPConf("madvise", 85), metaServer, metrics.DummyMetrics{})
+	conf := &dynamicqrm.FragMemConfiguration{EnableFragMem: true, THPDefaultConfig: "madvise", THPHighOrderScoreThreshold: 85}
+	err = doMemTHP(conf, metaServer, metrics.DummyMetrics{})
 	assert.NoError(t, err)
 
 	b, rerr := os.ReadFile(thpFile)
+	assert.NoError(t, rerr)
+	assert.Equal(t, "never\n", string(b))
+	b, rerr = os.ReadFile(shmemFile)
 	assert.NoError(t, rerr)
 	assert.Equal(t, "never\n", string(b))
 }
@@ -365,9 +346,9 @@ func TestGetHighOrderThreshold(t *testing.T) {
 	t.Parallel()
 
 	assert.InDelta(t, 85.0, getHighOrderThreshold(nil), 1e-6)
-	assert.InDelta(t, 85.0, getHighOrderThreshold(makeTHPConf("madvise", 0)), 1e-6)
-	assert.InDelta(t, 100.0, getHighOrderThreshold(makeTHPConf("madvise", 150)), 1e-6)
-	assert.InDelta(t, 1.0, getHighOrderThreshold(makeTHPConf("madvise", 1)), 1e-6)
+	assert.InDelta(t, 85.0, getHighOrderThreshold(&dynamicqrm.FragMemConfiguration{THPDefaultConfig: "madvise", THPHighOrderScoreThreshold: 0}), 1e-6)
+	assert.InDelta(t, 100.0, getHighOrderThreshold(&dynamicqrm.FragMemConfiguration{THPDefaultConfig: "madvise", THPHighOrderScoreThreshold: 150}), 1e-6)
+	assert.InDelta(t, 1.0, getHighOrderThreshold(&dynamicqrm.FragMemConfiguration{THPDefaultConfig: "madvise", THPHighOrderScoreThreshold: 1}), 1e-6)
 }
 
 func TestDisableTHPAtPath(t *testing.T) {
@@ -412,6 +393,57 @@ func TestEnableTHPMadviseAtPath(t *testing.T) {
 	b, rerr = os.ReadFile(f2)
 	assert.NoError(t, rerr)
 	assert.Equal(t, "madvise\n", string(b))
+}
+
+func TestEnableTHPAdviseAtPath(t *testing.T) {
+	t.Parallel()
+
+	// already advise
+	f1 := createTempFile(t, "always within_size [advise] never deny force\n")
+	defer os.Remove(f1)
+	err := setTHPModeAtPath(f1, "advise")
+	assert.NoError(t, err)
+	b, rerr := os.ReadFile(f1)
+	assert.NoError(t, rerr)
+	assert.Equal(t, "always within_size [advise] never deny force\n", string(b))
+
+	// should set advise
+	f2 := createTempFile(t, "always within_size advise [never] deny force\n")
+	defer os.Remove(f2)
+	err = setTHPModeAtPath(f2, "advise")
+	assert.NoError(t, err)
+	b, rerr = os.ReadFile(f2)
+	assert.NoError(t, rerr)
+	assert.Equal(t, "advise\n", string(b))
+}
+
+func TestDisableTHPDenyAtPath(t *testing.T) {
+	t.Parallel()
+
+	// already deny
+	f1 := createTempFile(t, "always within_size advise never [deny] force\n")
+	defer os.Remove(f1)
+	err := setTHPModeAtPath(f1, "deny")
+	assert.NoError(t, err)
+	b, rerr := os.ReadFile(f1)
+	assert.NoError(t, rerr)
+	assert.Equal(t, "always within_size advise never [deny] force\n", string(b))
+
+	// should set deny
+	f2 := createTempFile(t, "always within_size [advise] never deny force\n")
+	defer os.Remove(f2)
+	err = setTHPModeAtPath(f2, "deny")
+	assert.NoError(t, err)
+	b, rerr = os.ReadFile(f2)
+	assert.NoError(t, rerr)
+	assert.Equal(t, "deny\n", string(b))
+}
+
+func TestSetTHPModeAtPathIfExistsMissing(t *testing.T) {
+	t.Parallel()
+
+	err := setTHPModeAtPathIfExists("/tmp/path/does/not/exist/shmem_enabled", "advise")
+	assert.NoError(t, err)
 }
 
 func TestSetTHPModeAtPathInvalid(t *testing.T) {

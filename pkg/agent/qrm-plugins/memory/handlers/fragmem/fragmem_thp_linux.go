@@ -20,7 +20,9 @@ limitations under the License.
 package fragmem
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	k8serrors "k8s.io/apimachinery/pkg/util/errors"
@@ -28,6 +30,7 @@ import (
 	memconsts "github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/memory/consts"
 	coreconfig "github.com/kubewharf/katalyst-core/pkg/config"
 	dynamicconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic"
+	dynamicqrm "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/adminqos/qrm"
 	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/helper"
@@ -37,6 +40,8 @@ import (
 )
 
 const (
+	thpModeAdvise  = "advise"
+	thpModeDeny    = "deny"
 	thpModeMadvise = "madvise"
 	thpModeAlways  = "always"
 	thpModeNever   = "never"
@@ -51,6 +56,10 @@ const (
 // It is a var (not const) so tests can override it with a temp file.
 var thpEnabledPath = procfsm.TransparentHugepageEnabledPath
 
+// thpShmemEnabledPath is the sysfs path for tmpfs/shmem THP mode.
+// It is a var (not const) so tests can override it with a temp file.
+var thpShmemEnabledPath = procfsm.TransparentHugepageShmemEnabledPath
+
 type thpDecision int
 
 const (
@@ -61,7 +70,7 @@ const (
 
 // SetMemTHP periodically tunes host THP based on high-order extfrag scores.
 func SetMemTHP(conf *coreconfig.Configuration,
-	_ interface{}, _ *dynamicconfig.DynamicAgentConfiguration,
+	_ interface{}, dynamicConf *dynamicconfig.DynamicAgentConfiguration,
 	emitter metrics.MetricEmitter, metaServer *metaserver.MetaServer,
 ) {
 	var errList []error
@@ -75,12 +84,20 @@ func SetMemTHP(conf *coreconfig.Configuration,
 		general.Errorf("%v", err)
 		return
 	}
-	if !conf.EnableSettingFragMem {
-		general.Infof("SetMemTHP skipped: EnableSettingFragMem disabled")
+	fragMemConf := getFragMemConfiguration(dynamicConf)
+	if fragMemConf == nil {
+		general.Infof("SetMemTHP skipped: dynamic fragmem configuration not found")
 		return
 	}
+	if !fragMemConf.EnableFragMem {
+		general.Infof("SetMemTHP skipped: EnableFragMem disabled")
+		return
+	}
+	general.Infof("SetMemTHP: EnableFragMem enabled")
 
-	mode := normalizeTHPMode(conf.THPDefaultConfig)
+	// Validation of the mode is done in setTHPModeAtPath, which is the only place before we write to the sysfs.
+	// THPDefaultConfig accepts any write-valid mode, including advise and deny.
+	mode := normalizeTHPMode(fragMemConf.THPDefaultConfig)
 	// If THPDefaultConfig is empty, skip THP tuning entirely.
 	if mode == "" {
 		general.Infof("SetMemTHP skipped: THPDefaultConfig is empty")
@@ -89,7 +106,7 @@ func SetMemTHP(conf *coreconfig.Configuration,
 	// If THPDefaultConfig is "never", fast-path to disable THP directly.
 	if mode == thpModeNever {
 		general.Infof("SetMemTHP: THPDefaultConfig=never, disable THP directly")
-		if err := setTHPModeAtPath(thpEnabledPath, thpModeNever); err != nil {
+		if err := setTHPMode(thpModeNever, thpModeDeny); err != nil {
 			errList = append(errList, err)
 		}
 		return
@@ -102,12 +119,12 @@ func SetMemTHP(conf *coreconfig.Configuration,
 		return
 	}
 
-	if err := doMemTHP(conf, metaServer, emitter); err != nil {
+	if err := doMemTHP(fragMemConf, metaServer, emitter); err != nil {
 		errList = append(errList, err)
 	}
 }
 
-func doMemTHP(conf *coreconfig.Configuration, metaServer *metaserver.MetaServer, emitter metrics.MetricEmitter) error {
+func doMemTHP(conf *dynamicqrm.FragMemConfiguration, metaServer *metaserver.MetaServer, emitter metrics.MetricEmitter) error {
 	if metaServer == nil || emitter == nil {
 		return nil
 	}
@@ -146,7 +163,7 @@ func doMemTHP(conf *coreconfig.Configuration, metaServer *metaserver.MetaServer,
 	switch decision {
 	case thpDecisionDisable:
 		general.Infof("THP disable triggered: maxHighOrderScore=%.1f numa=%d threshold=%.1f", maxScore, maxNumaID, threshold)
-		return setTHPModeAtPath(thpEnabledPath, thpModeNever)
+		return setTHPMode(thpModeNever, thpModeDeny)
 	case thpDecisionEnable:
 		// Be conservative: only try to recover when we have valid scores for all NUMA nodes.
 		// If metrics are missing on any NUMA node, keep current THP mode unchanged.
@@ -155,8 +172,8 @@ func doMemTHP(conf *coreconfig.Configuration, metaServer *metaserver.MetaServer,
 			if mode == "" {
 				mode = thpModeMadvise
 			}
-			general.Infof("THP enable triggered: maxHighOrderScore=%.1f enableThreshold=%.1f threshold=%.1f recoverTo=%s", maxScore, enableThreshold, threshold, mode)
-			return setTHPModeAtPath(thpEnabledPath, mode)
+			general.Infof("THP enable triggered: maxHighOrderScore=%.1f enableThreshold=%.1f threshold=%.1f recoverTo=%s shmemRecoverTo=%s", maxScore, enableThreshold, threshold, mode, thpModeAdvise)
+			return setTHPMode(mode, thpModeAdvise)
 		}
 		general.Infof("THP enable skipped due to missing metrics: maxHighOrderScore=%.1f enableThreshold=%.1f threshold=%.1f missingScore=%d", maxScore, enableThreshold, threshold, missingScore)
 		return nil
@@ -166,7 +183,7 @@ func doMemTHP(conf *coreconfig.Configuration, metaServer *metaserver.MetaServer,
 	}
 }
 
-func getHighOrderThreshold(conf *coreconfig.Configuration) float64 {
+func getHighOrderThreshold(conf *dynamicqrm.FragMemConfiguration) float64 {
 	if conf == nil {
 		return defaultHighOrderThreshold
 	}
@@ -196,12 +213,34 @@ func decideTHPDecision(maxScore, threshold float64) thpDecision {
 	return thpDecisionNone
 }
 
+func setTHPMode(enabledMode, shmemMode string) error {
+	var errList []error
+
+	if err := setTHPModeAtPath(thpEnabledPath, enabledMode); err != nil {
+		errList = append(errList, err)
+	}
+	if err := setTHPModeAtPathIfExists(thpShmemEnabledPath, shmemMode); err != nil {
+		errList = append(errList, err)
+	}
+
+	return k8serrors.NewAggregate(errList)
+}
+
+func setTHPModeAtPathIfExists(path, mode string) error {
+	err := setTHPModeAtPath(path, mode)
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		general.Infof("THP path %s not found, skip applying mode %q", path, mode)
+		return nil
+	}
+	return err
+}
+
 func setTHPModeAtPath(path, mode string) error {
 	normalizedMode := normalizeTHPMode(mode)
 	switch normalizedMode {
-	case thpModeMadvise, thpModeAlways, thpModeNever:
+	case thpModeAdvise, thpModeDeny, thpModeMadvise, thpModeAlways, thpModeNever:
 	default:
-		return fmt.Errorf("invalid THP mode %q, expected one of %q/%q/%q", normalizedMode, thpModeMadvise, thpModeAlways, thpModeNever)
+		return fmt.Errorf("invalid THP mode %q, expected one of %q/%q/%q/%q/%q", normalizedMode, thpModeAdvise, thpModeDeny, thpModeMadvise, thpModeAlways, thpModeNever)
 	}
 
 	content, err := procfsm.ReadFileNoStat(path)
